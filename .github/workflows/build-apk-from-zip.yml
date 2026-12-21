@@ -1,1 +1,108 @@
+name: Build APK from uploaded zip
 
+# Is file repository ke ROOT mein .github/workflows/ ke andar rakhein (zip ke andar nahi).
+# Phir jab bhi main branch par koi .zip upload / push hogi, ye workflow us zip ko kholta hai,
+# Debug APK banata hai aur Releases mein "debug-<number>" naam se laga deta hai (aur Artifact mein bhi).
+# Haath se bhi chal sakta hai: Actions -> Build APK from uploaded zip -> Run workflow.
+on:
+  push:
+    branches: [ main ]
+    paths: [ '**.zip' ]
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: "Zip ka path (khali chhorein to sab se naya / aakhri zip)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Find the zip
+        id: zip
+        env:
+          INPUT_ZIP: ${{ github.event.inputs.zip_path }}
+        run: |
+          set -e
+          ZIP=""
+          if [ -n "$INPUT_ZIP" ]; then ZIP="$INPUT_ZIP"; fi
+          if [ -z "$ZIP" ]; then
+            ZIP=$(git diff --name-only --diff-filter=AM HEAD~1 HEAD -- '*.zip' 2>/dev/null | tail -1 || true)
+          fi
+          if [ -z "$ZIP" ]; then
+            ZIP=$(git ls-files '*.zip' | tail -1)
+          fi
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            echo "::error::Repository mein koi .zip nahi mili"; exit 1
+          fi
+          echo "Using zip: $ZIP"
+          echo "path=$ZIP" >> "$GITHUB_OUTPUT"
+
+      - name: Unzip
+        run: |
+          mkdir -p "$RUNNER_TEMP/src"
+          unzip -q -o "${{ steps.zip.outputs.path }}" -d "$RUNNER_TEMP/src"
+          # Android project woh folder hai jis mein gradlew aur settings.gradle(.kts) dono hon
+          DIR=""
+          for g in $(find "$RUNNER_TEMP/src" -name gradlew -type f); do
+            d=$(dirname "$g")
+            if [ -f "$d/settings.gradle.kts" ] || [ -f "$d/settings.gradle" ]; then DIR="$d"; break; fi
+          done
+          if [ -z "$DIR" ]; then echo "::error::Zip ke andar Android project (gradlew + settings.gradle) nahi mila"; exit 1; fi
+          echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+          chmod +x "$DIR/gradlew"
+          echo "Project folder: $DIR"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Unit tests (failure does not stop the APK)
+        working-directory: ${{ env.PROJECT_DIR }}
+        continue-on-error: true
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Name the APK
+        run: |
+          APK=$(ls "$PROJECT_DIR"/app/build/outputs/apk/debug/*.apk | head -1)
+          NAME=$(grep '^VERSION_NAME=' "$PROJECT_DIR/gradle.properties" | cut -d= -f2)
+          cp "$APK" "InvoicePlus-debug-v${NAME:-0}-build${{ github.run_number }}.apk"
+          ls -la InvoicePlus-debug-*.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: InvoicePlus-debug-apk
+          path: InvoicePlus-debug-*.apk
+
+      - name: Put the APK in Releases (easy download on the phone)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "debug-${{ github.run_number }}" InvoicePlus-debug-*.apk \
+            --prerelease \
+            --title "Debug build ${{ github.run_number }}" \
+            --notes "Debug APK built from ${{ steps.zip.outputs.path }} (commit ${GITHUB_SHA::7}). Test build, not the signed release."
+
+      - name: Save reports and logs when something failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-reports
+          path: ${{ env.PROJECT_DIR }}/app/build/reports/
+          if-no-files-found: ignore
